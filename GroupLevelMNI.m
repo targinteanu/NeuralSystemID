@@ -49,7 +49,7 @@ camlight;
 legend([{'RH','LH'}, subjnames], 'Location','eastoutside')
 
 %% 
-dtol = 1; % MNI mm
+dtol = 2.5; dnear = 3; % MNI mm
 xyzall = reshape(permute(xyz, [1 3 2]), [], 3);
 xyzd = permute(xyzall, [1,3,2]);
 xyzd = xyzd - permute(xyzd, [2,1,3]);
@@ -58,4 +58,75 @@ for ch = 63:63:size(xyzd,1)
     xyzd((ch-62):ch, (ch-62):ch) = inf;
 end
 sum(xyzd(:) <= dtol)
-figure; histogram(xyzd(:), 'BinEdges',0:.1:4);
+figure; histogram(xyzd(:), 'BinLimits',[0,dnear]); grid on;
+xlabel('Dist (MNI mm)'); ylabel('# contacts'); 
+title("dist between contacts");
+subtitle("within "+dnear+" MNI mm"); 
+dscore = mat2cell(xyzd,ones(height(xyzd),1));
+dscore = cellfun(@(d) mean(d(d <= dnear)), dscore);
+[~,drank] = sort(dscore,'ascend');
+drank(drank) = 1:length(drank);
+
+cent = xyzall(drank,:); cdist = xyzd(drank, drank);
+cent = mat2cell(cent, ones(height(cent),1));
+for xi = 1:height(cent)
+    if ~isempty(cent{xi})
+        for xj = (xi+1):height(cent)
+            if cdist(xi,xj) <= dtol
+                cent{xi} = [cent{xi}; cent{xj}];
+                cent{xj} = [];
+            end
+        end
+    end
+end
+
+centN = cellfun(@height, cent); 
+cent = cent(centN>0); centN = centN(centN>0);
+cent = cellfun(@(p) mean(p,1), cent, 'UniformOutput',false);
+cent = cell2mat(cent);
+figure; histogram(centN); grid on; 
+xlabel('# subjects'); ylabel('# contacts');
+title("contacts shared across subjects");
+subtitle(dtol+" MNI mm tolerance");
+
+%% {R, L}
+cents = {cent(cent(:,1)>=0,:), cent(cent(:,1)<0,:)};
+centNs = {centN(cent(:,1)>=0), centN(cent(:,1)<0)};
+templatemeshes = {template_rh, template_lh};
+
+%%
+for lat = 1:2 % R, L
+
+    source = struct();
+    source.pos = cents{lat};
+    source.pow = centNs{lat};
+    source.dimord = 'pos';
+    source.coordsys = 'mni';
+    source.unit = 'mm';
+
+    cfg = [];
+    cfg.parameter = 'pow';
+    cfg.interpmethod = 'sphere_weighteddistance';
+    cfg.sphereradius = dtol;
+    interp_source = ft_sourceinterpolate(cfg, source, templatemeshes{lat});
+
+    cfg = [];
+    cfg.funparameter = 'pow';
+    cfg.funcolorlim = [min(centNs{lat}), max(centNs{lat})]; % normalize
+    cfg.method = 'surface';
+    cfg.interpmethod = 'nearest';
+    cfg.sphereradius = dtol;
+    cfg.camlight = 'no';
+    cfg.figure = 'yes';
+    cfg.funcolormap = 'default';
+
+    srcpltcfg = ft_sourceplot(cfg, interp_source, templatemeshes{lat});
+
+    view([0 90]);
+    ax = gca;
+    ax.Children(2).FaceColor = [1,1,1]; % brain mesh
+    ax.Children(2).FaceAlpha = .7; % brain mesh
+    material dull;
+    lighting gouraud;
+    camlight;
+end
