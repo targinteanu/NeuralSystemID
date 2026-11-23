@@ -132,10 +132,24 @@ for lat = 1:2 % R, L
 end
 
 %%
+
+atlas = ft_read_atlas('template/atlas/aal/ROI_MNI_V4.nii');
+
 cent = cent(centN>1,:); centN = centN(centN>1);
+centlbl = cell(size(centN));
 centsubj = zeros(size(cent,1), length(subjnames));
 for ic = 1:size(cent,1)
     xc = cent(ic,:);
+
+    cfg            = [];
+    cfg.roi        = xc;
+    cfg.atlas      = atlas;
+    %cfg.inputcoord = 'mni';
+    cfg.output     = 'single';
+    labels = ft_volumelookup(cfg, atlas);
+    [~, indx] = max(labels.count);
+    centlbl{ic} = labels.name{indx};
+
     dc = xyz - xc; dc = sqrt(sum(dc.^2,2));
     for is = 1:length(subjnames)
         centsubj(ic,is) = sum(dc(:,:,is)<=dtol);
