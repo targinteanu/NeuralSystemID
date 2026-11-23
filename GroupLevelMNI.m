@@ -113,20 +113,32 @@ for lat = 1:2 % R, L
     cfg = [];
     cfg.funparameter = 'pow';
     cfg.funcolorlim = [min(centNs{lat}), max(centNs{lat})]; % normalize
-    cfg.method = 'surface';
+    cfg.method = 'cloud';
     cfg.interpmethod = 'nearest';
     cfg.sphereradius = dtol;
     cfg.camlight = 'no';
     cfg.figure = 'yes';
-    cfg.funcolormap = 'default';
+    %cfg.funcolormap = 'default';
 
     srcpltcfg = ft_sourceplot(cfg, interp_source, templatemeshes{lat});
 
     view([0 90]);
-    ax = gca;
-    ax.Children(2).FaceColor = [1,1,1]; % brain mesh
-    ax.Children(2).FaceAlpha = .7; % brain mesh
-    material dull;
-    lighting gouraud;
+    %ax = gca;
+    %ax.Children(2).FaceColor = [1,1,1]; % brain mesh
+    %ax.Children(2).FaceAlpha = .7; % brain mesh
+    %material dull;
+    %lighting gouraud;
     camlight;
 end
+
+%%
+cent = cent(centN>1,:); centN = centN(centN>1);
+centsubj = zeros(size(cent,1), length(subjnames));
+for ic = 1:size(cent,1)
+    xc = cent(ic,:);
+    dc = xyz - xc; dc = sqrt(sum(dc.^2,2));
+    for is = 1:length(subjnames)
+        centsubj(ic,is) = sum(dc(:,:,is)<=dtol);
+    end
+end
+figure; heatmap(centsubj);
