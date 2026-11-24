@@ -48,7 +48,7 @@ camlight;
 
 legend([{'RH','LH'}, subjnames], 'Location','eastoutside')
 
-%% 
+%% identify contacts shared by subjects 
 dtol = 2.9; dnear = 3; % MNI mm
 xyzall = reshape(permute(xyz, [1 3 2]), [], 3);
 xyzd = permute(xyzall, [1,3,2]);
@@ -94,7 +94,7 @@ cents = {cent(cent(:,1)>=0,:), cent(cent(:,1)<0,:)};
 centNs = {centN(cent(:,1)>=0), centN(cent(:,1)<0)};
 templatemeshes = {template_rh, template_lh};
 
-%%
+%% show counts on template brain
 for lat = 1:2 % R, L
 
     source = struct();
@@ -131,7 +131,7 @@ for lat = 1:2 % R, L
     camlight;
 end
 
-%%
+%% anat lbl of common contacts 
 
 atlas = ft_read_atlas('template/atlas/aal/ROI_MNI_V4.nii');
 
@@ -163,7 +163,7 @@ for ic = 1:size(centssel{lat},1)
     end
 end
 end
-%%
+%% show heatmaps to find subj groups 
 figure;
 for lat = 1:2 % R, L
     centsubjl = centsubj{lat};
@@ -178,3 +178,52 @@ for lat = 1:2 % R, L
     xlabel('Subject'); 
     ylabel('contact'); 
 end
+
+%% assign subj groups 
+subjgrp = {{...
+    {'PD23N007', 'PD24N007', 'PD26N002'},   ... R parietal
+    {'PD23N003', 'PD23N009', 'PD26N006'}},{ ... R peri-central
+    {'PD25N009', 'PD25N010', 'PD25N013'},   ... L prefrontal
+    {'PD22N008', 'PD24N001', 'PD26N007'}}}; ... L peri-central
+subjgrpxyz = cellfun(@(c) cell(size(c)), subjgrp, 'UniformOutput',false);
+subjgrplbl = subjgrpxyz;
+
+for lat = 1:length(subjgrp)
+    centsubjl = centsubj{lat};
+    for sg = 1:length(subjgrp{lat})
+        sn = subjgrp{lat}{sg};
+        inclsubj = cellfun(@(name) find(strcmp(name, subjnames)), sn);
+        centsubjlg = centsubjl(:,inclsubj);
+        inclcent = prod(centsubjlg,2) > 0;
+        subjgrpxyz{lat}{sg} = centssel{lat}(inclcent,:);
+        centlbll = centlbl{lat}(inclcent);
+        centlbll = unique(centlbll);
+        if length(centlbll) > 1
+            centlbll = centlbll(~strcmp(centlbll, 'no label found'));
+            if length(centlbll) > 1
+                centlbll = join(centlbll, ' & ');
+            end
+        end
+        subjgrplbl{lat}(sg) = centlbll;
+    end
+end
+
+%% show subj grp elecs
+figure;
+ft_plot_mesh(template_rh, 'facealpha',0.7, 'facecolor',[1,1,1]);
+hold on
+ft_plot_mesh(template_lh, 'facealpha',0.7, 'facecolor',[1,1,1]);
+lgd = ["RH", "LH"];
+for lat = 1:length(subjgrp)
+    for sg = 1:length(subjgrp{lat})
+        xyzg = subjgrpxyz{lat}{sg};
+        plot3(xyzg(:,1), xyzg(:,2), xyzg(:,3), 'o', ...
+            'MarkerSize',4, 'LineWidth',3);
+        lgd = [lgd, string(subjgrplbl{lat}{sg})];
+    end
+end
+legend(lgd, 'Location','eastoutside')
+view([90 90]);
+material dull;
+lighting gouraud;
+camlight;
