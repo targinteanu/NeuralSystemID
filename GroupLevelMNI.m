@@ -49,7 +49,7 @@ camlight;
 legend([{'RH','LH'}, subjnames], 'Location','eastoutside')
 
 %% 
-dtol = 2.5; dnear = 3; % MNI mm
+dtol = 2.9; dnear = 3; % MNI mm
 xyzall = reshape(permute(xyz, [1 3 2]), [], 3);
 xyzd = permute(xyzall, [1,3,2]);
 xyzd = xyzd - permute(xyzd, [2,1,3]);
@@ -135,11 +135,17 @@ end
 
 atlas = ft_read_atlas('template/atlas/aal/ROI_MNI_V4.nii');
 
-cent = cent(centN>1,:); centN = centN(centN>1);
-centlbl = cell(size(centN));
-centsubj = zeros(size(cent,1), length(subjnames));
-for ic = 1:size(cent,1)
-    xc = cent(ic,:);
+centsel = cent(centN>1,:); centNsel = centN(centN>1);
+centR = centsel(:,1)>=0; centL = centsel(:,1)<0;
+centssel = {centsel(centR,:), centsel(centL,:)};
+centsNsel = {centNsel(centR), centNsel(centL)};
+
+centlbl = cellfun(@(Ns) cell(size(Ns)), centsNsel, 'UniformOutput',false);
+centsubj = cellfun(@(c) zeros(size(c,1), length(subjnames)), centssel, ...
+    'UniformOutput',false);
+for lat = 1:2 % R, L
+for ic = 1:size(centssel{lat},1)
+    xc = centssel{lat}(ic,:);
 
     cfg            = [];
     cfg.roi        = xc;
@@ -148,11 +154,27 @@ for ic = 1:size(cent,1)
     cfg.output     = 'single';
     labels = ft_volumelookup(cfg, atlas);
     [~, indx] = max(labels.count);
-    centlbl{ic} = labels.name{indx};
+    lbl = labels.name{indx}; lbl(lbl=='_') = ' ';
+    centlbl{lat}{ic} = lbl;
 
     dc = xyz - xc; dc = sqrt(sum(dc.^2,2));
     for is = 1:length(subjnames)
-        centsubj(ic,is) = sum(dc(:,:,is)<=dtol);
+        centsubj{lat}(ic,is) = sum(dc(:,:,is)<=dtol);
     end
 end
-figure; heatmap(centsubj);
+end
+%%
+figure;
+for lat = 1:2 % R, L
+    centsubjl = centsubj{lat};
+    inclsubj = sum(centsubjl,1) > 0;
+    inclcent = sum(centsubjl,2) > 0;
+    centsubjl = centsubjl(inclcent, inclsubj);
+    centlbll = centlbl{lat}(inclcent);
+    centlbll = (1:length(centlbll))' + ": " + string(centlbll);
+    subplot(1,2,lat);
+    heatmap(subjnames(inclsubj), centlbll, centsubjl);
+    set(gca(), 'FontSize',8);
+    xlabel('Subject'); 
+    ylabel('contact'); 
+end
