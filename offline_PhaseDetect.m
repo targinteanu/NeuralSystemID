@@ -325,7 +325,7 @@ pwrAll = movmean(pwrAll, ARwin);
 
 % step-by-step plot for debugging 
 if dodebug
-    fig1 = figure;
+    fig1 = figure('Theme','light');
     plot(t, dataOneChannel, ':k'); hold on; grid on; plot(t, dataOneChannelFilt2, 'k');
     tPast = t-seconds(filtdelay/SamplingFreq);
     hFlt = plot(tPast, dataOneChannelFilt, 'b');
@@ -334,7 +334,8 @@ if dodebug
     hFore = [];
     hWin = patch([t(1),t(1),t(1),t(1)], ...
         [max(dataOneChannelFilt2), max(dataOneChannelFilt2), min(dataOneChannelFilt2), min(dataOneChannelFilt2)], ...
-        'k', 'FaceAlpha',0, 'EdgeColor','k');
+        'k', 'FaceAlpha',0, 'EdgeColor','r');
+    pause(.001); drawnow; pause(.001);
 end
 
 progTick = .05; prog = 0; % track progress
@@ -468,6 +469,7 @@ for tind = packetLength:packetLength:length(dataOneChannel)
             delete(hFore);
             hFore = plot(tPast(tind + (1:length(dataFuture))), dataFuture, '--b');
             hStimPlan.YData(tind+i2nextStim-filtdelay) = dataFuture(i2nextStim);
+            pause(.001); drawnow; pause(.001);
         end
 
         % Step 6: Send a stimulus pulse when appropriate 
@@ -487,6 +489,7 @@ for tind = packetLength:packetLength:length(dataOneChannel)
                 if dodebug
                     hStimPlan.YData = nan(size(hStimPlan.YData));
                     hStimDone.YData(toStim) = dataOneChannelFilt2(toStim);
+                    pause(.001); drawnow; pause(.001);
                 end
             end
         %elseif i2nextStim_prev > filtdelay
@@ -495,6 +498,7 @@ for tind = packetLength:packetLength:length(dataOneChannel)
             i2nextStim_prev = i2nextStim;
         end
         if dodebug
+            pause(.001); drawnow; pause(.001);
             keyboard
         end
 
