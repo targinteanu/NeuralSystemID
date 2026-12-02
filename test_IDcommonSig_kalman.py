@@ -19,16 +19,16 @@ from test_IDcommonSig import CSV_FILE, FS, SIGNAL_COLUMN, preprocess
 
 
 AR_ORDER = 8
-DECIMATE = 25  # 55 Hz model rate retains 13.75 samples per 4 Hz cycle.
+DECIMATE = 20
 MAX_ITER = 100
 LL_TOL_PER_SAMPLE = 1e-6
-PHASE_PASSBAND = (1.0, 4.0)
+PHASE_PASSBAND = (2.0, 24.0)
 
-# Three real first-order all-pass sections in each branch. These coefficients
-# were fitted to a 90-degree relative phase over 1--4 Hz at 55 Hz; no complex-
-# valued signal is used by the model.
-AP_I = np.array([-0.7277324941, -0.0051433743, -0.9136802153])
-AP_Q = np.array([-0.9725258868, -0.5312424675, -0.8386299129])
+# Three real first-order all-pass sections in each branch. These fixed
+# coefficients were fitted to a 90-degree relative phase over 2--24 Hz at
+# Fs/DECIMATE = 68.75 Hz; no complex-valued signal is used by the model.
+AP_I = np.array([0.6745, -0.7612, -0.2087])
+AP_Q = np.array([-0.5285, 0.1885, -0.9269])
 
 
 def cascade_allpass(coeff: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -214,9 +214,8 @@ def main() -> None:
     phase_error = np.angle(Hq[band] / Hi[band]) + np.pi/2
     phase_error = np.angle(np.exp(1j*phase_error))
     print(f"Data rows={len(frame):,}, Fs={FS:g} Hz; model Fs={fsd:g} Hz after decimation x{DECIMATE}.")
-    print("Preprocessing: a=1--4 Hz; b=45--55 Hz -> Hilbert envelope -> 1--4 Hz.")
     print("Model: scalar real AR(8) source; fixed real parallel IIR all-pass splitter; a=I+noise, b=cI*I+cQ*Q+noise.")
-    print(f"Phase split 1--4 Hz: RMS error from -90 deg={np.rad2deg(np.sqrt(np.mean(phase_error**2))):.3f} deg; max={np.rad2deg(np.max(np.abs(phase_error))):.3f} deg.")
+    print(f"Phase split 2--24 Hz: RMS error from -90 deg={np.rad2deg(np.sqrt(np.mean(phase_error**2))):.3f} deg; max={np.rad2deg(np.max(np.abs(phase_error))):.3f} deg.")
     print(f"EM iterations={fit['iterations']}, converged={fit['converged']}, |dLL|/N={fit['delta']:.4g}")
     print(f"AR coefficients (lag 1..8): {np.array2string(fit['phi'], precision=5)}")
     print(f"q={fit['q']:.6g}; cI={fit['cI']:.6g}; cQ={fit['cQ']:.6g}; Ra={fit['Ra']:.6g}; Rb={fit['Rb']:.6g}")
