@@ -179,12 +179,14 @@ def fit_em(y1: np.ndarray, y2: np.ndarray) -> dict:
     floor = max(np.var(y1), np.var(y2), 1e-12) * 1e-9
     old_ll, last_delta, converged = -np.inf, np.inf, False
     last_good = None
+    loglike_history = []
 
     for iteration in range(1, MAX_ITER + 1):
         sm = kalman_smooth(y, B, Sigma, c, r1, r2)
         if not np.isfinite(sm["loglike"]):
             break
         last_good = sm
+        loglike_history.append(float(sm["loglike"]))
         m, V, cross = sm["mean"], sm["cov"], sm["cross"]
         prev, nxt = m[:-1], m[1:]
         Eprev = V[:-1] + np.einsum("ni,nj->nij", prev, prev)
@@ -225,10 +227,12 @@ def fit_em(y1: np.ndarray, y2: np.ndarray) -> dict:
         if last_good is None:
             raise RuntimeError("Kalman likelihood became invalid before a valid E step")
         sm = last_good
+    loglike_history.append(float(sm["loglike"]))
     return {"B": B, "Sigma": Sigma, "c": c, "r1": r1, "r2": r2,
             "loglike": sm["loglike"], "mean": sm["mean"], "cov": sm["cov"],
             "iterations": iteration, "converged": converged,
-            "last_delta": last_delta, "radius": spectral_radius(B)}
+            "last_delta": last_delta, "radius": spectral_radius(B),
+            "loglike_history": np.asarray(loglike_history)}
 
 
 def main() -> None:
@@ -278,7 +282,7 @@ def main() -> None:
                   "Q_smoother_sd": sdQ, "a_decimated": a_d,
                   "b_decimated": b_d, "b_fitted": b_hat}).to_csv(output_csv, index=False)
 
-    fig, ax = plt.subplots(3, 1, figsize=(12, 10), constrained_layout=True)
+    fig, ax = plt.subplots(4, 1, figsize=(12, 13), constrained_layout=True)
     show = min(len(I), round(10 * fs_d))
     ax[0].plot(t[:show], a_d[:show] / np.std(a_d), label="a (z score)", lw=0.8)
     ax[0].plot(t[:show], b_d[:show] / np.std(b_d), label="b (z score)", lw=0.8)
@@ -286,15 +290,23 @@ def main() -> None:
     ax[0].legend()
     ax[1].plot(t[:show], a_d[:show], label="a", alpha=0.6, lw=0.7)
     ax[1].plot(t[:show], I[:show], label="smoothed I component", lw=1.0)
+    ax[1].plot(t[:show], Q[:show], label="smoothed Q component", lw=1.0)
     ax[1].fill_between(t[:show], I[:show] - 1.96 * sdI[:show],
                        I[:show] + 1.96 * sdI[:show], alpha=0.2,
-                       label="model-based 95% interval")
+                       label="I model-based 95% interval")
+    ax[1].fill_between(t[:show], Q[:show] - 1.96 * sdQ[:show],
+                       Q[:show] + 1.96 * sdQ[:show], alpha=0.2,
+                       label="Q model-based 95% interval")
     ax[1].set(title="EM/Kalman source reconstruction (fixed AR order 8)", xlabel="Time (s)")
     ax[1].legend()
     ax[2].plot(t, I, label="I", lw=0.7)
     ax[2].plot(t, Q, label="Q", lw=0.7)
     ax[2].set(title="Smoothed in-phase and quadrature components", xlabel="Time (s)", ylabel="Amplitude")
     ax[2].legend()
+    ax[3].plot(np.arange(len(fit["loglike_history"])), fit["loglike_history"], "o-", ms=3)
+    ax[3].set(title="EM observed log-likelihood trace", xlabel="EM update (0 = initial parameters)",
+              ylabel="Log-likelihood $\\ell_k$")
+    ax[3].grid(True, alpha=0.25)
     plot_path = Path(__file__).with_name("test_IDcommonSig_kalman_results.png")
     fig.savefig(plot_path, dpi=160)
     plt.close(fig)
