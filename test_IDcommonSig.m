@@ -4,6 +4,6 @@ x = Tbl.CLFP_AP_T___Central;
 t = Tbl.Time;
 Fs = 1/median(seconds(diff(Tbl.Time)));
 F50 = fir1(1023,[45,55]/(Fs/2));
-Fl = fir1(2047,[2,24]/(Fs/2));
+Fl = fir1(2047,[1,24]/(Fs/2));
 a = filtfilt(Fl,1,x);
 b = filtfilt(F50,1,x); b = envelope(b); b = filtfilt(Fl,1,b);
