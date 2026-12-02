@@ -23,7 +23,7 @@ SIGNAL_COLUMN = "CLFP_02"  # Source channel in the updated CSV export.
 def preprocess(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Reproduce fir1/filtfilt plus envelope from the MATLAB starter."""
     h_high = signal.firwin(1024, [140, 160], pass_zero=False, fs=FS, window="hamming")
-    h_low = signal.firwin(4096, [4, 30], pass_zero=False, fs=FS, window="hamming")
+    h_low = signal.firwin(4096, [10, 30], pass_zero=False, fs=FS, window="hamming")
     a = signal.filtfilt(h_low, [1.0], x)
     x_high = signal.filtfilt(h_high, [1.0], x)
     b = signal.filtfilt(h_low, [1.0], np.abs(signal.hilbert(x_high)))
@@ -107,10 +107,10 @@ def plot(a: np.ndarray, b: np.ndarray, result: dict, path: Path) -> None:
     ax[0].set(title="Original processed traces at the same sample times", xlabel="Time (s)")
     ax[0].legend()
 
-    band = (f >= 4) & (f <= 30)
+    band = (f >= 10) & (f <= 30)
     ax[1].plot(f[band], coherence[band])
     ax[1].set(xlabel="Frequency (Hz)", ylabel="Magnitude-squared coherence",
-              ylim=(0, 1), title="Coherence in the common 4–30 Hz filter band")
+              ylim=(0, 1), title="Coherence in the common 10–30 Hz filter band")
     ax[1].grid(True, alpha=0.25)
     ax[2].plot(f[band], 10 * np.log10(np.maximum(abs(cross[band]), 1e-30)))
     ax[2].set(xlabel="Frequency (Hz)", ylabel="Cross-spectrum magnitude (dB)",
@@ -136,7 +136,7 @@ def main() -> None:
 
     gamma = result["gamma"]
     print(f"CSV rows={len(frame):,}; Fs={FS:g} Hz; duration={len(frame)/FS:.3f} s")
-    print("Preprocessing: a=4–30 Hz; b=140–160 Hz -> Hilbert envelope -> 4–30 Hz")
+    print("Preprocessing: a=10–30 Hz; b=140–160 Hz -> Hilbert envelope -> 10–30 Hz")
     print("All comparisons below use the original same-sample alignment; no time lag is estimated.")
     print(f"Zero-offset real correlation: {result['r']:.5f}")
     print(f"Real OLS/TLS gains b ~= g*a: {result['ols']:.6g} / {result['tls']:.6g}")
@@ -151,10 +151,10 @@ def main() -> None:
     print(f"Complex PCA first-component fraction={result['pc_fraction']:.5f}")
     print(f"Scalar CCA at zero offset={result['cca']:.5f} (same as |real correlation| here)")
 
-    band = (result["f"] >= 4) & (result["f"] <= 30)
+    band = (result["f"] >= 10) & (result["f"] <= 30)
     coh = result["coherence"]
     peak = np.flatnonzero(band)[np.argmax(coh[band])]
-    print(f"4–30 Hz coherence: mean={np.mean(coh[band]):.5f}; "
+    print(f"10–30 Hz coherence: mean={np.mean(coh[band]):.5f}; "
           f"max={coh[peak]:.5f} at {result['f'][peak]:.3f} Hz")
     print(f"Cross-spectral phase at that peak-coherence frequency="
           f"{np.angle(result['cross'][peak], deg=True):.3f} degrees")

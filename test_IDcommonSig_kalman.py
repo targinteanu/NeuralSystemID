@@ -1,7 +1,7 @@
 """Scalar AR(8) source with a real IIR all-pass phase splitter, EM and RTS smoother.
 
 At the decimated sample rate the fixed parallel all-pass branches approximate a
-90-degree phase split over 4--30 Hz. The smoother jointly infers the source and
+90-degree phase split over 10--30 Hz. The smoother jointly infers the source and
 filter states from a and b. EM estimates AR(8), q, cI, cQ, Ra and Rb.
 """
 
@@ -22,12 +22,12 @@ AR_ORDER = 8
 DECIMATE = 10  # 137.5 Hz model rate gives about 4.6 samples per 30 Hz cycle.
 MAX_ITER = 100
 LL_TOL_PER_SAMPLE = 1e-6
-PHASE_PASSBAND = (4.0, 30.0)
+PHASE_PASSBAND = (10.0, 30.0)
 
 # Three real first-order all-pass sections in each branch, fitted to a 90-degree
-# relative phase over 4--30 Hz at Fs/DECIMATE = 137.5 Hz. The model stays real.
-AP_I = np.array([0.4645234563, -0.4320540854, -0.8196825460])
-AP_Q = np.array([-0.6586943003, -0.9428757280, -0.1003526533])
+# relative phase over 10--30 Hz at Fs/DECIMATE = 137.5 Hz. The model stays real.
+AP_I = np.array([-0.2599607587, -0.7070314555, 0.5687671591])
+AP_Q = np.array([-0.5030051278, 0.0614020990, -0.8987735570])
 
 
 def cascade_allpass(coeff: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -214,8 +214,8 @@ def main() -> None:
     phase_error = np.angle(np.exp(1j*phase_error))
     print(f"Data rows={len(frame):,}, Fs={FS:g} Hz; model Fs={fsd:g} Hz after decimation x{DECIMATE}.")
     print("Model: scalar real AR(8) source; fixed real parallel IIR all-pass splitter; a=I+noise, b=cI*I+cQ*Q+noise.")
-    print("Preprocessing: a=4--30 Hz; b=140--160 Hz -> Hilbert envelope -> 4--30 Hz.")
-    print(f"Phase split 4--30 Hz: RMS error from -90 deg={np.rad2deg(np.sqrt(np.mean(phase_error**2))):.3f} deg; max={np.rad2deg(np.max(np.abs(phase_error))):.3f} deg.")
+    print("Preprocessing: a=10--30 Hz; b=140--160 Hz -> Hilbert envelope -> 10--30 Hz.")
+    print(f"Phase split 10--30 Hz: RMS error from -90 deg={np.rad2deg(np.sqrt(np.mean(phase_error**2))):.3f} deg; max={np.rad2deg(np.max(np.abs(phase_error))):.3f} deg.")
     print(f"EM iterations={fit['iterations']}, converged={fit['converged']}, |dLL|/N={fit['delta']:.4g}")
     print(f"AR coefficients (lag 1..8): {np.array2string(fit['phi'], precision=5)}")
     print(f"q={fit['q']:.6g}; cI={fit['cI']:.6g}; cQ={fit['cQ']:.6g}; Ra={fit['Ra']:.6g}; Rb={fit['Rb']:.6g}")
