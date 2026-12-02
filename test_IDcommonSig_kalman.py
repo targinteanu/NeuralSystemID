@@ -1,10 +1,8 @@
-"""Real 2D AR(8) latent source estimated by EM and a Kalman smoother.
+"""Scalar AR(8) source with a real IIR all-pass phase splitter, EM and RTS smoother.
 
-The latent source at sample k is u[k] = [I[k], Q[k]] (both real). Each AR(8)
-lag matrix is constrained to [[alpha,-beta],[beta,alpha]], so lagged vectors
-can rotate while both quadratures share the same dynamics. Measurement
-model: a[k]=I[k]+noise_a; b[k]=c_I*I[k]+c_Q*Q[k]+noise_b. Thus b's gain is
-sqrt(c_I^2+c_Q^2), and its phase rotation is atan2(-c_Q,c_I).
+At the decimated sample rate the fixed parallel all-pass branches approximate a
+90-degree phase split over 2--24 Hz. The smoother jointly infers the source and
+filter states from a and b. EM estimates AR(8), q, cI, cQ, Ra and Rb.
 """
 
 from pathlib import Path
@@ -15,304 +13,253 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy import linalg, signal
+from threadpoolctl import threadpool_limits
 
 from test_IDcommonSig import CSV_FILE, FS, SIGNAL_COLUMN, preprocess
 
 
 AR_ORDER = 8
-DECIMATE = 20  # 24 Hz passband remains below the 34.375 Hz Nyquist frequency.
-MAX_ITER = 40
-LL_TOL_PER_SAMPLE = 1e-5
+DECIMATE = 20
+MAX_ITER = 100
+LL_TOL_PER_SAMPLE = 1e-6
+PHASE_PASSBAND = (2.0, 24.0)
+
+# Three real first-order all-pass sections in each branch. These fixed
+# coefficients were fitted to a 90-degree relative phase over 2--24 Hz at
+# Fs/DECIMATE = 68.75 Hz; no complex-valued signal is used by the model.
+AP_I = np.array([0.6745, -0.7612, -0.2087])
+AP_Q = np.array([-0.5285, 0.1885, -0.9269])
 
 
-def companion(B: np.ndarray) -> np.ndarray:
-    """16x16 companion matrix for a 2D vector AR(8), B shape (2, 16)."""
-    F = np.zeros((2 * AR_ORDER, 2 * AR_ORDER))
-    F[:2] = B
-    F[2:, :-2] = np.eye(2 * AR_ORDER - 2)
-    return F
+def cascade_allpass(coeff: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return numerator/denominator for cascaded (a+z^-1)/(1+a*z^-1)."""
+    b = np.array([1.0]); a = np.array([1.0])
+    for alpha in coeff:
+        b = np.convolve(b, [alpha, 1.0])
+        a = np.convolve(a, [1.0, alpha])
+    return b, a
 
 
-def project_rotational(B: np.ndarray) -> np.ndarray:
-    """Project each 2x2 lag block to alpha*I + beta*[[0,-1],[1,0]]."""
-    blocks = B.reshape(2, AR_ORDER, 2).transpose(1, 0, 2).copy()
-    for j, M in enumerate(blocks):
-        alpha = 0.5 * (M[0, 0] + M[1, 1])
-        beta = 0.5 * (M[1, 0] - M[0, 1])
-        blocks[j] = [[alpha, -beta], [beta, alpha]]
-    return blocks.transpose(1, 0, 2).reshape(2, 2 * AR_ORDER)
+def phase_splitter() -> dict:
+    bi, ai = cascade_allpass(AP_I)
+    bq, aq = cascade_allpass(AP_Q)
+    Ai, Bi, Ci, Di = signal.tf2ss(bi, ai)
+    Aq, Bq, Cq, Dq = signal.tf2ss(bq, aq)
+    return {"Ai": Ai, "Bi": Bi[:, 0], "Ci": Ci[0], "Di": float(Di[0, 0]),
+            "Aq": Aq, "Bq": Bq[:, 0], "Cq": Cq[0], "Dq": float(Dq[0, 0]),
+            "bi": bi, "ai": ai, "bq": bq, "aq": aq}
 
 
-def constrained_ar_mstep(sum_uv: np.ndarray, sum_vv: np.ndarray, ridge: float) -> np.ndarray:
-    """Exact least-squares update for A_j=alpha_j*I+beta_j*J, all real."""
-    I = np.eye(2)
-    J = np.array([[0.0, -1.0], [1.0, 0.0]])
-    basis = (I, J)
-    normal = np.zeros((2 * AR_ORDER, 2 * AR_ORDER))
-    rhs = np.zeros(2 * AR_ORDER)
-    for j in range(AR_ORDER):
-        sj = slice(2 * j, 2 * j + 2)
-        E_u_vj = sum_uv[:, sj]  # sum E[u[t] u[t-j-1]^T]
-        for di, Di in enumerate(basis):
-            ii = 2 * j + di
-            rhs[ii] = np.trace(Di.T @ E_u_vj)
-            for ell in range(AR_ORDER):
-                sl = slice(2 * ell, 2 * ell + 2)
-                E_ul_uj = sum_vv[sl, sj]
-                for dk, Dk in enumerate(basis):
-                    kk = 2 * ell + dk
-                    normal[ii, kk] = np.trace(Di.T @ Dk @ E_ul_uj)
-    theta = np.linalg.solve((normal + normal.T) * 0.5 + np.eye(len(rhs)) * ridge, rhs)
-    B = np.zeros((2, 2 * AR_ORDER))
-    for j in range(AR_ORDER):
-        alpha, beta = theta[2 * j:2 * j + 2]
-        B[:, 2*j:2*j+2] = [[alpha, -beta], [beta, alpha]]
-    return B
+def model_matrices(phi: np.ndarray, filt: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build augmented transition, unit-q injection, and branch output rows."""
+    ni, nq = filt["Ai"].shape[0], filt["Aq"].shape[0]
+    d = AR_ORDER + ni + nq
+    F = np.zeros((d, d))
+    F[0, :AR_ORDER] = phi
+    F[1:AR_ORDER, :AR_ORDER-1] = np.eye(AR_ORDER-1)
+    ii = AR_ORDER
+    iq = ii + ni
+    F[ii:ii+ni, ii:ii+ni] = filt["Ai"]
+    F[ii:ii+ni, 0] = filt["Bi"]
+    F[iq:iq+nq, iq:iq+nq] = filt["Aq"]
+    F[iq:iq+nq, 0] = filt["Bq"]
+    G = np.zeros(d); G[0] = 1.0
+    hI = np.zeros(d); hI[0] = filt["Di"]; hI[ii:ii+ni] = filt["Ci"]
+    hQ = np.zeros(d); hQ[0] = filt["Dq"]; hQ[iq:iq+nq] = filt["Cq"]
+    return F, G, hI, hQ
 
 
-def spectral_radius(B: np.ndarray) -> float:
-    return float(np.max(np.abs(np.linalg.eigvals(companion(B)))))
+def stationary_cov(F: np.ndarray, G: np.ndarray, q: float) -> np.ndarray:
+    P = linalg.solve_discrete_lyapunov(F, q * np.outer(G, G))
+    return (P + P.T) * 0.5 + np.eye(len(P)) * 1e-10
 
 
-def stabilize(B_new: np.ndarray, B_old: np.ndarray) -> np.ndarray:
-    B_new = project_rotational(B_new)
-    if spectral_radius(B_new) < 0.995:
-        return B_new
-    for alpha in (0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125):
-        candidate = project_rotational(B_old + alpha * (B_new - B_old))
-        if spectral_radius(candidate) < 0.995:
-            return candidate
-    return B_old.copy()
-
-
-def state_process_cov(Sigma: np.ndarray) -> np.ndarray:
-    Q = np.zeros((2 * AR_ORDER, 2 * AR_ORDER))
-    Q[:2, :2] = Sigma
-    return Q
-
-
-def stationary_cov(F: np.ndarray, Sigma: np.ndarray) -> np.ndarray:
-    P = linalg.solve_discrete_lyapunov(F, state_process_cov(Sigma))
-    return (P + P.T) * 0.5 + np.eye(F.shape[0]) * 1e-10
-
-
-def kalman_smooth(y: np.ndarray, B: np.ndarray, Sigma: np.ndarray,
-                  c: np.ndarray, r1: float, r2: float) -> dict:
-    """Linear Kalman filter and RTS smoother for two scalar observations."""
-    n, d = len(y), 2 * AR_ORDER
-    F = companion(B)
-    Q = state_process_cov(Sigma)
-    P0 = stationary_cov(F, Sigma)
-    H = np.zeros((2, d))
-    H[0, 0] = 1.0
-    H[1, :2] = c
-    R = np.diag([r1, r2])
+def kalman_smooth(y: np.ndarray, phi: np.ndarray, q: float, cI: float,
+                  cQ: float, Ra: float, Rb: float, filt: dict) -> dict:
+    F, G, hI, hQ = model_matrices(phi, filt)
+    Qproc = q * np.outer(G, G)
+    H = np.vstack([hI, cI * hI + cQ * hQ])
+    R = np.diag([Ra, Rb])
+    n, d = y.shape[0], F.shape[0]
+    P = stationary_cov(F, G, q)
+    m = np.zeros(d)
     mp = np.zeros((n, d)); Pp = np.zeros((n, d, d))
     mf = np.zeros((n, d)); Pf = np.zeros((n, d, d))
     ll = 0.0
-    m, P = np.zeros(d), P0
-
-    for t in range(n):
-        if t:
+    for k in range(n):
+        if k:
             m = F @ m
-            P = F @ P @ F.T + Q
-        mp[t], Pp[t] = m, P
-        innovation = y[t] - H @ m
+            P = F @ P @ F.T + Qproc
+        mp[k], Pp[k] = m, P
+        v = y[k] - H @ m
         S = H @ P @ H.T + R
         sign, logdet = np.linalg.slogdet(S)
-        if not np.isfinite(sign) or sign <= 0 or not np.isfinite(logdet):
+        if sign <= 0 or not np.isfinite(logdet):
             return {"loglike": -np.inf}
-        ll += -0.5 * (2 * np.log(2 * np.pi) + logdet +
-                      innovation @ np.linalg.solve(S, innovation))
+        ll += -0.5 * (2*np.log(2*np.pi) + logdet + v @ np.linalg.solve(S, v))
         K = np.linalg.solve(S, H @ P).T
-        m = m + K @ innovation
-        P = P - K @ H @ P
+        m = m + K @ v
+        IKH = np.eye(d) - K @ H
+        P = IKH @ P @ IKH.T + K @ R @ K.T
         P = (P + P.T) * 0.5
-        mf[t], Pf[t] = m, P
-
-    if n > 1:
-        rhs = (Pf[:-1] @ F.T).transpose(0, 2, 1)
-        J = np.linalg.solve(Pp[1:].transpose(0, 2, 1), rhs).transpose(0, 2, 1)
-    else:
-        J = np.zeros((0, d, d))
+        mf[k], Pf[k] = m, P
+    # The augmented process has rank-one innovations; its state covariance is
+    # ill-conditioned. Batched eigendecomposition supplies rank-aware inverses
+    # without a slow per-sample pseudoinverse loop.
+    Pnext = (Pp[1:] + Pp[1:].transpose(0, 2, 1)) * 0.5
+    eigval, eigvec = np.linalg.eigh(Pnext)
+    cutoff = np.maximum(eigval[:, -1:] * 1e-11, 1e-14)
+    invval = np.where(eigval > cutoff, 1.0 / np.maximum(eigval, 1e-300), 0.0)
+    Pinv = (eigvec * invval[:, None, :]) @ eigvec.transpose(0, 2, 1)
+    J = np.einsum("nij,jk,nkl->nil", Pf[:-1], F.T, Pinv, optimize=True)
     ms, Ps = mf.copy(), Pf.copy()
-    for t in range(n - 2, -1, -1):
-        ms[t] += J[t] @ (ms[t + 1] - mp[t + 1])
-        Ps[t] += J[t] @ (Ps[t + 1] - Pp[t + 1]) @ J[t].T
-        Ps[t] = (Ps[t] + Ps[t].T) * 0.5
-    cross = np.zeros((n - 1, d, d))
-    for t in range(1, n):
-        cross[t - 1] = Ps[t] @ J[t - 1].T
-    return {"loglike": float(ll), "mean": ms, "cov": Ps, "cross": cross}
+    for k in range(n-2, -1, -1):
+        ms[k] += J[k] @ (ms[k+1] - mp[k+1])
+        Ps[k] += J[k] @ (Ps[k+1] - Pp[k+1]) @ J[k].T
+        Ps[k] = (Ps[k] + Ps[k].T) * 0.5
+    cross = np.array([Ps[k+1] @ J[k].T for k in range(n-1)])
+    return {"loglike": float(ll), "mean": ms, "cov": Ps, "cross": cross,
+            "F": F, "G": G, "hI": hI, "hQ": hQ}
 
 
-def initial_parameters(y1: np.ndarray, y2: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
-    n, p = len(y1), AR_ORDER
-    # Initialize Q from the part of b not linearly explained by a; this is only
-    # an EM starting point, not an assumption that this residual is the source.
-    g0 = float(np.dot(y1, y2) / max(np.dot(y1, y1), 1e-20))
-    q0 = y2 - g0 * y1
-    q0 *= np.std(y1) / max(np.std(q0), 1e-12)
-    u = np.column_stack([y1, q0])
-    target = u[p:]
-    design = np.column_stack([u[p - j - 1:len(u) - j - 1] for j in range(p)])
-    sum_uv = target.T @ design
-    sum_vv = design.T @ design
-    B = constrained_ar_mstep(sum_uv, sum_vv, 1e-10)
-    if spectral_radius(B) >= 0.995:
-        B = stabilize(B, np.zeros_like(B))
-    residual = target - design @ B.T
-    q0 = float(np.trace(residual.T @ residual / len(residual)) / 2)
-    Sigma = np.eye(2) * (q0 + max(np.var(y1), np.var(y2), 1e-12) * 1e-6)
-    c = np.linalg.lstsq(u, y2, rcond=None)[0]
-    r1 = max(0.25 * np.var(y1), np.var(y1) * 1e-5)
-    r2 = max(0.75 * np.var(y2), np.var(y2) * 1e-5)
-    return B, Sigma, c, float(r1), float(r2)
+def stable_phi(phi: np.ndarray, previous: np.ndarray) -> np.ndarray:
+    def radius(v):
+        F = np.zeros((AR_ORDER, AR_ORDER)); F[0] = v
+        F[1:, :-1] = np.eye(AR_ORDER-1)
+        return np.max(np.abs(np.linalg.eigvals(F)))
+    if radius(phi) < 0.995:
+        return phi
+    for frac in (0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125):
+        trial = previous + frac * (phi - previous)
+        if radius(trial) < 0.995:
+            return trial
+    return previous.copy()
 
 
-def fit_em(y1: np.ndarray, y2: np.ndarray) -> dict:
-    """EM updates the vector AR(8), process covariance, b projection, and R."""
-    y1 = np.asarray(y1, float) - np.mean(y1)
-    y2 = np.asarray(y2, float) - np.mean(y2)
-    y = np.column_stack([y1, y2])
-    B, Sigma, c, r1, r2 = initial_parameters(y1, y2)
-    floor = max(np.var(y1), np.var(y2), 1e-12) * 1e-9
-    old_ll, last_delta, converged = -np.inf, np.inf, False
-    last_good = None
-    loglike_history = []
-
-    for iteration in range(1, MAX_ITER + 1):
-        sm = kalman_smooth(y, B, Sigma, c, r1, r2)
+def fit_em(a: np.ndarray, b: np.ndarray, filt: dict) -> dict:
+    a = np.asarray(a, float) - np.mean(a)
+    b = np.asarray(b, float) - np.mean(b)
+    y = np.column_stack([a, b]); n = len(y)
+    phi = np.linalg.lstsq(np.column_stack([a[AR_ORDER-j-1:n-j-1] for j in range(AR_ORDER)]),
+                          a[AR_ORDER:], rcond=None)[0]
+    phi = stable_phi(phi, np.zeros_like(phi))
+    q = max(np.var(a) * 0.02, 1e-10)
+    cI, cQ = 1.0, 0.0
+    Ra, Rb = max(np.var(a)*0.25, 1e-10), max(np.var(b)*0.5, 1e-10)
+    floor = max(np.var(a), np.var(b), 1e-12) * 1e-9
+    history = []; converged = False; delta = np.inf
+    for iteration in range(1, MAX_ITER+1):
+        sm = kalman_smooth(y, phi, q, cI, cQ, Ra, Rb, filt)
         if not np.isfinite(sm["loglike"]):
             break
-        last_good = sm
-        loglike_history.append(float(sm["loglike"]))
+        history.append(sm["loglike"])
         m, V, cross = sm["mean"], sm["cov"], sm["cross"]
-        prev, nxt = m[:-1], m[1:]
-        Eprev = V[:-1] + np.einsum("ni,nj->nij", prev, prev)
-        Cross = cross + np.einsum("ni,nj->nij", nxt, prev)
-        # u[t] is the first two coordinates; v[t-1] is the first 16.
-        sum_vv = np.sum(Eprev, axis=0)
-        sum_uv = np.sum(Cross[:, :2, :], axis=0)
-        B_new = constrained_ar_mstep(sum_uv, sum_vv, floor)
-        B_new = stabilize(B_new, B)
-        sum_uu = np.sum(V[1:, :2, :2] +
-                        np.einsum("ni,nj->nij", nxt[:, :2], nxt[:, :2]), axis=0)
-        residual_cov = (sum_uu - B_new @ sum_uv.T - sum_uv @ B_new.T +
-                        B_new @ sum_vv @ B_new.T) / (len(y1) - 1)
-        q_new = max(float(np.trace(residual_cov) / 2), floor)
-        Sigma_new = np.eye(2) * q_new
+        # AR(8) regression sufficient statistics from smoothed source-state moments.
+        V0 = V[:-1, :AR_ORDER, :AR_ORDER]
+        prev = m[:-1, :AR_ORDER]
+        Svv = np.sum(V0 + np.einsum("ni,nj->nij", prev, prev), axis=0)
+        E_xv = cross[:, 0, :AR_ORDER] + m[1:, 0, None] * prev
+        Sxv = np.sum(E_xv, axis=0)
+        phi_new = np.linalg.solve(Svv + floor*np.eye(AR_ORDER), Sxv)
+        phi_new = stable_phi(phi_new, phi)
+        Exx = np.sum(V[1:, 0, 0] + m[1:, 0]**2)
+        q_new = (Exx - 2*phi_new@Sxv + phi_new@Svv@phi_new) / max(n-1, 1)
+        q_new = max(float(q_new), floor)
 
-        second_u = V[:, :2, :2] + np.einsum("ni,nj->nij", m[:, :2], m[:, :2])
-        sum_uu_all = np.sum(second_u, axis=0)
-        sum_bu = np.sum(y2[:, None] * m[:, :2], axis=0)
-        c_new = np.linalg.solve(sum_uu_all + np.eye(2) * floor, sum_bu)
-        r1_new = np.mean(y1 ** 2 - 2 * y1 * m[:, 0] + second_u[:, 0, 0])
-        c_u = m[:, :2] @ c_new
-        c_second_c = np.einsum("i,nij,j->n", c_new, second_u, c_new)
-        r2_new = np.mean(y2 ** 2 - 2 * y2 * c_u + c_second_c)
-        r1_new, r2_new = max(float(r1_new), floor), max(float(r2_new), floor)
-
-        ll = sm["loglike"]
-        if np.isfinite(old_ll):
-            last_delta = abs(ll - old_ll) / len(y1)
-        B, Sigma, c, r1, r2 = B_new, Sigma_new, c_new, r1_new, r2_new
-        if last_delta < LL_TOL_PER_SAMPLE:
+        hI, hQ = sm["hI"], sm["hQ"]
+        muI, muQ = m @ hI, m @ hQ
+        varI = np.einsum("i,nij,j->n", hI, V, hI)
+        varQ = np.einsum("i,nij,j->n", hQ, V, hQ)
+        covIQ = np.einsum("i,nij,j->n", hI, V, hQ)
+        cmat = np.array([[np.sum(muI**2 + varI), np.sum(muI*muQ + covIQ)],
+                         [np.sum(muI*muQ + covIQ), np.sum(muQ**2 + varQ)]])
+        cy = np.array([np.sum(b*muI), np.sum(b*muQ)])
+        c_new = np.linalg.solve(cmat + floor*np.eye(2), cy)
+        bmean = c_new[0]*muI + c_new[1]*muQ
+        bvar = c_new[0]**2*varI + c_new[1]**2*varQ + 2*c_new[0]*c_new[1]*covIQ
+        Ra_new = max(float(np.mean((a-muI)**2 + varI)), floor)
+        Rb_new = max(float(np.mean((b-bmean)**2 + bvar)), floor)
+        delta = abs(history[-1] - history[-2])/n if len(history) > 1 else np.inf
+        phi, q, cI, cQ, Ra, Rb = phi_new, q_new, float(c_new[0]), float(c_new[1]), Ra_new, Rb_new
+        if delta < LL_TOL_PER_SAMPLE:
             converged = True
             break
-        old_ll = ll
-
-    sm = kalman_smooth(y, B, Sigma, c, r1, r2)
+    sm = kalman_smooth(y, phi, q, cI, cQ, Ra, Rb, filt)
     if "mean" not in sm:
-        if last_good is None:
-            raise RuntimeError("Kalman likelihood became invalid before a valid E step")
-        sm = last_good
-    loglike_history.append(float(sm["loglike"]))
-    return {"B": B, "Sigma": Sigma, "c": c, "r1": r1, "r2": r2,
-            "loglike": sm["loglike"], "mean": sm["mean"], "cov": sm["cov"],
-            "iterations": iteration, "converged": converged,
-            "last_delta": last_delta, "radius": spectral_radius(B),
-            "loglike_history": np.asarray(loglike_history)}
+        raise RuntimeError("Kalman smoother failed to produce a valid result")
+    history.append(sm["loglike"])
+    return {**sm, "phi": phi, "q": q, "cI": cI, "cQ": cQ, "Ra": Ra, "Rb": Rb,
+            "iterations": iteration, "converged": converged, "delta": delta,
+            "history": np.asarray(history)}
 
 
 def main() -> None:
-    df = pd.read_csv(CSV_FILE)
-    x = pd.to_numeric(df[SIGNAL_COLUMN], errors="coerce").to_numpy()
-    a, b = preprocess(x)
-    a_d = signal.decimate(a, DECIMATE, ftype="fir", zero_phase=True)
-    b_d = signal.decimate(b, DECIMATE, ftype="fir", zero_phase=True)
-    fs_d = FS / DECIMATE
-    fit = fit_em(a_d, b_d)
-    m, V, c = fit["mean"], fit["cov"], fit["c"]
-    I, Q = m[:, 0], m[:, 1]
-    b_hat = c[0] * I + c[1] * Q
-    ra, rb = a_d - I, b_d - b_hat
-    corr_a = np.corrcoef(a_d, I)[0, 1]
-    corr_b = np.corrcoef(b_d, b_hat)[0, 1]
-    phase = np.degrees(np.arctan2(-c[1], c[0]))
-    gain = np.hypot(c[0], c[1])
-    lag1_a = np.corrcoef(ra[:-1], ra[1:])[0, 1]
-    lag1_b = np.corrcoef(rb[:-1], rb[1:])[0, 1]
-
-    print(f"Data: {len(df):,} samples at {FS:g} Hz; fitted at {fs_d:g} Hz after decimation x{DECIMATE}.")
-    print("Latent source: real vector u[k]=[I[k], Q[k]] with rotationally constrained vector AR(8).")
-    print("Observations: a=I+noise; b=cI*I+cQ*Q+noise. EM estimates AR matrices, process covariance, cI/cQ, and measurement variances.")
-    print(f"EM: iterations={fit['iterations']}, converged={fit['converged']}, "
-          f"last |dLL|/N={fit['last_delta']:.3g}; transition spectral radius={fit['radius']:.5f}")
-    print("AR(8) coefficient matrices A1..A8:")
-    print(np.array2string(fit["B"].reshape(2, AR_ORDER, 2).transpose(1, 0, 2), precision=4))
-    print(f"Isotropic process covariance Q =\n{fit['Sigma']}")
-    print(f"Measurement variances: R_a={fit['r1']:.6g}, R_b={fit['r2']:.6g}")
-    print(f"  relative to observed channel variance: a={fit['r1']/np.var(a_d):.4f}, "
-          f"b={fit['r2']/np.var(b_d):.4g}")
-    print(f"b observation vector [cI,cQ]=[{c[0]:.6g}, {c[1]:.6g}]")
-    print(f"Estimated b scale={gain:.6g}, phase rotation={phase:.3f} degrees")
-    print(f"Reconstruction correlations: a vs I={corr_a:.4f}, b vs fitted projection={corr_b:.4f}")
-    print(f"Residual lag-1 correlations: a={lag1_a:.4f}, b={lag1_b:.4f} (white measurement errors should be near zero)")
+    frame = pd.read_csv(CSV_FILE)
+    raw = pd.to_numeric(frame[SIGNAL_COLUMN], errors="coerce").to_numpy()
+    a, b = preprocess(raw)
+    a = signal.decimate(a, DECIMATE, ftype="fir", zero_phase=True)
+    b = signal.decimate(b, DECIMATE, ftype="fir", zero_phase=True)
+    fsd = FS / DECIMATE
+    filt = phase_splitter()
+    fit = fit_em(a, b, filt)
+    m, P = fit["mean"], fit["cov"]
+    I, Q = m @ fit["hI"], m @ fit["hQ"]
+    bfit = fit["cI"]*I + fit["cQ"]*Q
+    sdI = np.sqrt(np.maximum(np.einsum("i,nij,j->n", fit["hI"], P, fit["hI"]), 0))
+    sdQ = np.sqrt(np.maximum(np.einsum("i,nij,j->n", fit["hQ"], P, fit["hQ"]), 0))
+    sdu = np.sqrt(np.maximum(P[:, 0, 0], 0))
+    f, Hi = signal.freqz(filt["bi"], filt["ai"], worN=4096, fs=fsd)
+    _, Hq = signal.freqz(filt["bq"], filt["aq"], worN=4096, fs=fsd)
+    band = (f >= PHASE_PASSBAND[0]) & (f <= PHASE_PASSBAND[1])
+    phase_error = np.angle(Hq[band] / Hi[band]) + np.pi/2
+    phase_error = np.angle(np.exp(1j*phase_error))
+    print(f"Data rows={len(frame):,}, Fs={FS:g} Hz; model Fs={fsd:g} Hz after decimation x{DECIMATE}.")
+    print("Model: scalar real AR(8) source; fixed real parallel IIR all-pass splitter; a=I+noise, b=cI*I+cQ*Q+noise.")
+    print(f"Phase split 2--24 Hz: RMS error from -90 deg={np.rad2deg(np.sqrt(np.mean(phase_error**2))):.3f} deg; max={np.rad2deg(np.max(np.abs(phase_error))):.3f} deg.")
+    print(f"EM iterations={fit['iterations']}, converged={fit['converged']}, |dLL|/N={fit['delta']:.4g}")
+    print(f"AR coefficients (lag 1..8): {np.array2string(fit['phi'], precision=5)}")
+    print(f"q={fit['q']:.6g}; cI={fit['cI']:.6g}; cQ={fit['cQ']:.6g}; Ra={fit['Ra']:.6g}; Rb={fit['Rb']:.6g}")
+    print(f"Reconstruction correlations: a vs I={np.corrcoef(a, I)[0,1]:.4f}; b vs fitted b={np.corrcoef(b, bfit)[0,1]:.4f}")
     if not fit["converged"]:
-        print("WARNING: EM did not converge within the iteration limit; parameter estimates and uncertainty are provisional.")
-
-    t = np.arange(len(I)) / fs_d
-    sdI = np.sqrt(np.maximum(V[:, 0, 0], 0))
-    sdQ = np.sqrt(np.maximum(V[:, 1, 1], 0))
-    output_csv = Path(__file__).with_name("test_IDcommonSig_kalman_reconstruction.csv")
-    pd.DataFrame({"time_seconds_from_window_start": t, "I_in_phase": I,
-                  "Q_quadrature": Q, "amplitude": np.hypot(I, Q),
-                  "phase_rad": np.arctan2(Q, I), "I_smoother_sd": sdI,
-                  "Q_smoother_sd": sdQ, "a_decimated": a_d,
-                  "b_decimated": b_d, "b_fitted": b_hat}).to_csv(output_csv, index=False)
-
-    fig, ax = plt.subplots(4, 1, figsize=(12, 13), constrained_layout=True)
-    show = min(len(I), round(10 * fs_d))
-    ax[0].plot(t[:show], a_d[:show] / np.std(a_d), label="a (z score)", lw=0.8)
-    ax[0].plot(t[:show], b_d[:show] / np.std(b_d), label="b (z score)", lw=0.8)
-    ax[0].set(title="Decimated observations at the same sample times", xlabel="Time (s)")
-    ax[0].legend()
-    ax[1].plot(t[:show], a_d[:show], label="a", alpha=0.6, lw=0.7)
-    ax[1].plot(t[:show], I[:show], label="smoothed I component", lw=1.0)
-    ax[1].plot(t[:show], Q[:show], label="smoothed Q component", lw=1.0)
-    ax[1].fill_between(t[:show], I[:show] - 1.96 * sdI[:show],
-                       I[:show] + 1.96 * sdI[:show], alpha=0.2,
-                       label="I model-based 95% interval")
-    ax[1].fill_between(t[:show], Q[:show] - 1.96 * sdQ[:show],
-                       Q[:show] + 1.96 * sdQ[:show], alpha=0.2,
-                       label="Q model-based 95% interval")
-    ax[1].set(title="EM/Kalman source reconstruction (fixed AR order 8)", xlabel="Time (s)")
-    ax[1].legend()
-    ax[2].plot(t, I, label="I", lw=0.7)
-    ax[2].plot(t, Q, label="Q", lw=0.7)
-    ax[2].set(title="Smoothed in-phase and quadrature components", xlabel="Time (s)", ylabel="Amplitude")
-    ax[2].legend()
-    ax[3].plot(np.arange(len(fit["loglike_history"])), fit["loglike_history"], "o-", ms=3)
-    ax[3].set(title="EM observed log-likelihood trace", xlabel="EM update (0 = initial parameters)",
-              ylabel="Log-likelihood $\\ell_k$")
-    ax[3].grid(True, alpha=0.25)
-    plot_path = Path(__file__).with_name("test_IDcommonSig_kalman_results.png")
-    fig.savefig(plot_path, dpi=160)
-    plt.close(fig)
-    print(f"Reconstruction CSV: {output_csv}")
-    print(f"Figure: {plot_path}")
+        print("WARNING: EM stopping criterion was not met within the iteration limit; treat estimates as provisional.")
+    t = np.arange(len(I))/fsd
+    out = Path(__file__).with_name("test_IDcommonSig_kalman_reconstruction.csv")
+    pd.DataFrame({"time_seconds_from_window_start": t, "source_u": m[:,0], "source_u_smoother_sd": sdu,
+                  "splitter_I": I, "splitter_Q": Q, "I_smoother_sd": sdI,
+                  "Q_smoother_sd": sdQ, "a_decimated": a, "b_decimated": b,
+                  "b_fitted": bfit}).to_csv(out, index=False)
+    fig, ax = plt.subplots(5, 1, figsize=(12, 16), constrained_layout=True)
+    show = min(len(t), round(10*fsd))
+    ax[0].plot(t[:show], a[:show]/np.std(a), label="a (z score)", lw=.8)
+    ax[0].plot(t[:show], b[:show]/np.std(b), label="b (z score)", lw=.8)
+    ax[0].set(title="Decimated observations", xlabel="Time (s)"); ax[0].legend()
+    ax[1].plot(t[:show], a[:show], label="a", alpha=.5, lw=.7)
+    ax[1].plot(t[:show], I[:show], label="splitter I", lw=1)
+    ax[1].plot(t[:show], Q[:show], label="splitter Q", lw=1)
+    ax[1].fill_between(t[:show], I[:show]-1.96*sdI[:show], I[:show]+1.96*sdI[:show], alpha=.18, label="I 95% interval")
+    ax[1].fill_between(t[:show], Q[:show]-1.96*sdQ[:show], Q[:show]+1.96*sdQ[:show], alpha=.18, label="Q 95% interval")
+    ax[1].set(title="All-pass branch signals and smoothed uncertainty", xlabel="Time (s)"); ax[1].legend(ncol=2)
+    ax[2].plot(t, m[:, 0], label="smoothed source u", lw=.8)
+    ax[2].fill_between(t, m[:, 0]-1.96*sdu, m[:, 0]+1.96*sdu, alpha=.18,
+                       label="u model-based 95% interval")
+    ax[2].set(title="Full-duration latent source u", xlabel="Time (s)", ylabel="Amplitude")
+    ax[2].legend(); ax[2].grid(True, alpha=.2)
+    ax[3].plot(f, np.rad2deg(np.angle(Hq/Hi)), lw=1)
+    ax[3].axhline(-90, color="k", ls="--", lw=.8); ax[3].set_xlim(0, fsd/2)
+    ax[3].axvspan(*PHASE_PASSBAND, alpha=.12, color="green")
+    ax[3].set(title="Designed I/Q branch phase difference", xlabel="Frequency (Hz)", ylabel="Q minus I phase (deg)")
+    ax[3].grid(True, alpha=.25)
+    ax[4].plot(np.arange(len(fit["history"])), fit["history"], "o-", ms=3)
+    ax[4].set(title="EM observed log-likelihood trace", xlabel="EM update (0 = initial parameters)", ylabel="Log-likelihood $\\ell_k$")
+    ax[4].grid(True, alpha=.25)
+    plot = Path(__file__).with_name("test_IDcommonSig_kalman_results.png")
+    fig.savefig(plot, dpi=160); plt.close(fig)
+    print(f"Reconstruction CSV: {out}")
+    print(f"Figure: {plot}")
 
 
 if __name__ == "__main__":
-    main()
+    # Small state matrices are much faster with one BLAS thread; otherwise
+    # launching a large thread pool at every sample dominates the recursion.
+    with threadpool_limits(limits=1):
+        main()
