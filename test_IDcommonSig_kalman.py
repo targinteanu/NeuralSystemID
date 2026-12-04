@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy import linalg, signal
+from scipy.special import gammaln
 from threadpoolctl import threadpool_limits
 
 from test_IDcommonSig import CSV_FILE, FS, SIGNAL_COLUMN, preprocess
@@ -20,8 +21,10 @@ from test_IDcommonSig import CSV_FILE, FS, SIGNAL_COLUMN, preprocess
 
 AR_ORDER = 8
 DECIMATE = 10  # 137.5 Hz model rate gives about 4.6 samples per 30 Hz cycle.
-MAX_ITER = 100
-LL_TOL_PER_SAMPLE = 1e-6
+MAX_ITER = 250
+MAP_TOL_PER_SAMPLE = 1e-6
+NOISE_PRIOR_MODE_FRACTION = 0.25
+NOISE_PRIOR_EFFECTIVE_N_FRACTION = 0.50
 PHASE_PASSBAND = (10.0, 30.0)
 
 # Three real first-order all-pass sections in each branch, fitted to a 90-degree
@@ -135,10 +138,30 @@ def stable_phi(phi: np.ndarray, previous: np.ndarray) -> np.ndarray:
     return previous.copy()
 
 
+def inverse_gamma_logpdf(value: float, shape: float, scale: float) -> float:
+    """Log density for an inverse-gamma(shape, scale) variance prior."""
+    return float(shape*np.log(scale) - gammaln(shape) -
+                 (shape+1)*np.log(value) - scale/value)
+
+
 def fit_em(a: np.ndarray, b: np.ndarray, filt: dict) -> dict:
     a = np.asarray(a, float) - np.mean(a)
     b = np.asarray(b, float) - np.mean(b)
     y = np.column_stack([a, b]); n = len(y)
+    # Each prior is scaled to its own channel variance. Parameterize the
+    # inverse-gamma by its mode R0 and effective prior sample count nu:
+    # alpha=nu/2-1 and beta=nu*R0/2.
+    prior_n = NOISE_PRIOR_EFFECTIVE_N_FRACTION * n
+    prior_mode_a = NOISE_PRIOR_MODE_FRACTION * np.var(a)
+    prior_mode_b = NOISE_PRIOR_MODE_FRACTION * np.var(b)
+    prior_shape = prior_n/2 - 1
+    prior_scale_a = prior_n*prior_mode_a/2
+    prior_scale_b = prior_n*prior_mode_b/2
+
+    def log_prior(Ra: float, Rb: float) -> float:
+        return (inverse_gamma_logpdf(Ra, prior_shape, prior_scale_a) +
+                inverse_gamma_logpdf(Rb, prior_shape, prior_scale_b))
+
     phi = np.linalg.lstsq(np.column_stack([a[AR_ORDER-j-1:n-j-1] for j in range(AR_ORDER)]),
                           a[AR_ORDER:], rcond=None)[0]
     phi = stable_phi(phi, np.zeros_like(phi))
@@ -146,12 +169,13 @@ def fit_em(a: np.ndarray, b: np.ndarray, filt: dict) -> dict:
     cI, cQ = 1.0, 0.0
     Ra, Rb = max(np.var(a)*0.25, 1e-10), max(np.var(b)*0.5, 1e-10)
     floor = max(np.var(a), np.var(b), 1e-12) * 1e-9
-    history = []; converged = False; delta = np.inf
+    history = []; ll_history = []; converged = False; delta = np.inf
     for iteration in range(1, MAX_ITER+1):
         sm = kalman_smooth(y, phi, q, cI, cQ, Ra, Rb, filt)
         if not np.isfinite(sm["loglike"]):
             break
-        history.append(sm["loglike"])
+        ll_history.append(sm["loglike"])
+        history.append(sm["loglike"] + log_prior(Ra, Rb))
         m, V, cross = sm["mean"], sm["cov"], sm["cross"]
         # AR(8) regression sufficient statistics from smoothed source-state moments.
         V0 = V[:-1, :AR_ORDER, :AR_ORDER]
@@ -176,20 +200,27 @@ def fit_em(a: np.ndarray, b: np.ndarray, filt: dict) -> dict:
         c_new = np.linalg.solve(cmat + floor*np.eye(2), cy)
         bmean = c_new[0]*muI + c_new[1]*muQ
         bvar = c_new[0]**2*varI + c_new[1]**2*varQ + 2*c_new[0]*c_new[1]*covIQ
-        Ra_new = max(float(np.mean((a-muI)**2 + varI)), floor)
-        Rb_new = max(float(np.mean((b-bmean)**2 + bvar)), floor)
+        # Posterior-mode variance updates from the expected residual sums of
+        # squares plus inverse-gamma pseudo-observations.
+        sse_a = float(np.sum((a-muI)**2 + varI))
+        sse_b = float(np.sum((b-bmean)**2 + bvar))
+        Ra_new = max((sse_a + prior_n*prior_mode_a)/(n+prior_n), floor)
+        Rb_new = max((sse_b + prior_n*prior_mode_b)/(n+prior_n), floor)
         delta = abs(history[-1] - history[-2])/n if len(history) > 1 else np.inf
         phi, q, cI, cQ, Ra, Rb = phi_new, q_new, float(c_new[0]), float(c_new[1]), Ra_new, Rb_new
-        if delta < LL_TOL_PER_SAMPLE:
+        if delta < MAP_TOL_PER_SAMPLE:
             converged = True
             break
     sm = kalman_smooth(y, phi, q, cI, cQ, Ra, Rb, filt)
     if "mean" not in sm:
         raise RuntimeError("Kalman smoother failed to produce a valid result")
-    history.append(sm["loglike"])
+    ll_history.append(sm["loglike"])
+    history.append(sm["loglike"] + log_prior(Ra, Rb))
     return {**sm, "phi": phi, "q": q, "cI": cI, "cQ": cQ, "Ra": Ra, "Rb": Rb,
             "iterations": iteration, "converged": converged, "delta": delta,
-            "history": np.asarray(history)}
+            "history": np.asarray(history), "loglike_history": np.asarray(ll_history),
+            "prior_mode_a": prior_mode_a, "prior_mode_b": prior_mode_b,
+            "prior_effective_n": prior_n}
 
 
 def main() -> None:
@@ -216,9 +247,11 @@ def main() -> None:
     print("Model: scalar real AR(8) source; fixed real parallel IIR all-pass splitter; a=I+noise, b=cI*I+cQ*Q+noise.")
     print("Preprocessing: a=10--30 Hz; b=140--160 Hz -> Hilbert envelope -> 10--30 Hz.")
     print(f"Phase split 10--30 Hz: RMS error from -90 deg={np.rad2deg(np.sqrt(np.mean(phase_error**2))):.3f} deg; max={np.rad2deg(np.max(np.abs(phase_error))):.3f} deg.")
-    print(f"EM iterations={fit['iterations']}, converged={fit['converged']}, |dLL|/N={fit['delta']:.4g}")
+    print("Noise priors: inverse-gamma, mode=25% of each channel variance, effective prior sample size=50% of record.")
+    print(f"  prior modes: Ra={fit['prior_mode_a']:.6g}, Rb={fit['prior_mode_b']:.6g}; effective N={fit['prior_effective_n']:.0f}")
+    print(f"MAP-EM iterations={fit['iterations']}, converged={fit['converged']}, |d log-posterior|/N={fit['delta']:.4g}")
     print(f"AR coefficients (lag 1..8): {np.array2string(fit['phi'], precision=5)}")
-    print(f"q={fit['q']:.6g}; cI={fit['cI']:.6g}; cQ={fit['cQ']:.6g}; Ra={fit['Ra']:.6g}; Rb={fit['Rb']:.6g}")
+    print(f"q={fit['q']:.6g}; cI={fit['cI']:.6g}; cQ={fit['cQ']:.6g}; Ra={fit['Ra']:.6g} ({fit['Ra']/np.var(a):.3f} Var(a)); Rb={fit['Rb']:.6g} ({fit['Rb']/np.var(b):.3f} Var(b))")
     print(f"Reconstruction correlations: a vs I={np.corrcoef(a, I)[0,1]:.4f}; b vs fitted b={np.corrcoef(b, bfit)[0,1]:.4f}")
     if not fit["converged"]:
         print("WARNING: EM stopping criterion was not met within the iteration limit; treat estimates as provisional.")
@@ -250,7 +283,7 @@ def main() -> None:
     ax[3].set(title="Designed I/Q branch phase difference", xlabel="Frequency (Hz)", ylabel="Q minus I phase (deg)")
     ax[3].grid(True, alpha=.25)
     ax[4].plot(np.arange(len(fit["history"])), fit["history"], "o-", ms=3)
-    ax[4].set(title="EM observed log-likelihood trace", xlabel="EM update (0 = initial parameters)", ylabel="Log-likelihood $\\ell_k$")
+    ax[4].set(title="MAP-EM log-posterior trace", xlabel="MAP-EM update (0 = initial parameters)", ylabel="Log-posterior (up to constant)")
     ax[4].grid(True, alpha=.25)
     plot = Path(__file__).with_name("test_IDcommonSig_kalman_results.png")
     fig.savefig(plot, dpi=160); plt.close(fig)
