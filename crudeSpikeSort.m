@@ -1,5 +1,5 @@
 %% load data 
-loadfilename = '/Users/torenarginteanu/Desktop/Data_PD/PD24N009/Neuro Omega/mat/LT/Saved To Table/Table Data 2026-09-04 16.02.54 d0a6723833db66/waveclusdata_LT1A_2.mat';
+loadfilename = '';
 load(loadfilename)
 %x = TblD.CSPK_01;
 %t = seconds(TblD.Time);
@@ -29,7 +29,7 @@ BPFn = conv(BPFn, notchNum); BPFd = conv(BPFd, notchDen);
 xf = filtfilt(BPFn,BPFd,x);
 
 %% identify threshold(s) 
-noiseabsTH = sqrt(5*std(x.^2)); % above this is noise
+noiseabsTH = 5*sqrt(std(x.^2)); % above this is noise
 % alternatively do this based on mean/SD
 [OL, lTH, uTH, mid] = isoutlier(xf, 'median', 'ThresholdFactor',5); 
 OL = find(OL);
@@ -127,7 +127,8 @@ WFS = WFS(:,1:nPC);
 %}
 WFS = tsne(WF, "NumDimensions",3); % 3D TSNE
 
-%% cluster waveforms 
+%% choose number of clusters (long)
+% searches through many possible k values 
 
 % identify # clusters, k
 krange = 2:ceil(size(WFS,1)/10);
@@ -243,6 +244,7 @@ for ki = unique(kidx)'
     plot(t(spki), x(spki), 'o');
 end
 plot([t(1), t(end)], [TH, TH], '--');
+plot([t(1), t(end)], [noiseabsTH, noiseabsTH], '--');
 grid on; 
 xlabel('time (s)'); 
 legend(["Signal", "cluster " + (1:k)]);
